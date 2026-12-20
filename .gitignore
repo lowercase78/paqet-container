@@ -1,0 +1,7 @@
+# Local paqet configs contain secret keys; never commit them.
+/config.yaml
+/config.yml
+/client.yaml
+/server.yaml
+.env
+*.log

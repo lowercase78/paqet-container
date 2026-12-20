@@ -1,0 +1,130 @@
+name: Docker
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and smoke-test (amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build amd64 image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: paqet-container:test
+          cache-from: type=gha,scope=paqet
+          cache-to: type=gha,mode=max,scope=paqet
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm paqet-container:test version | tee /tmp/version.txt
+          grep -q '^Platform:   linux/amd64$' /tmp/version.txt
+          grep -q '^Version:    v' /tmp/version.txt
+
+          secret="$(docker run --rm paqet-container:test secret | tr -d '\r\n')"
+          [[ "$secret" =~ ^[0-9a-f]{64}$ ]]
+
+          docker run --rm paqet-container:test --help | grep -q 'Available Commands'
+
+          docker run --rm --entrypoint sh paqet-container:test -c \
+            'test -s /usr/share/licenses/paqet/LICENSE && test -s /usr/share/doc/paqet/README.upstream.md'
+          docker run --rm --entrypoint sh paqet-container:test -c \
+            'if ldd /usr/local/bin/paqet 2>&1 | grep -q "=>"; then echo "binary is dynamically linked"; exit 1; fi'
+
+  build:
+    name: Build and publish (amd64, arm64, arm/v7)
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Compute lowercase image name
+        id: image
+        shell: bash
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64,arm
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=long
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            IMAGE_VERSION=${{ steps.meta.outputs.version }}
+          cache-from: type=gha,scope=paqet
+          cache-to: type=gha,mode=max,scope=paqet
+
+      - name: Publish summary
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### Published image"
+            echo ""
+            echo "- \`${IMAGE}:${VERSION}\`"
+            echo "- Digest: \`${DIGEST}\`"
+            echo "- Platforms: \`linux/amd64\`, \`linux/arm64\`, \`linux/arm/v7\`"
+          } >> "$GITHUB_STEP_SUMMARY"

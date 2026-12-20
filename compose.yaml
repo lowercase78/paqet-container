@@ -1,0 +1,16 @@
+services:
+  paqet:
+    build: .
+    image: ghcr.io/lowercase78/paqet-container:latest
+    container_name: paqet
+    restart: unless-stopped
+    # paqet must see and inject packets on a real host interface.
+    network_mode: host
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./config.yaml:/etc/paqet/config.yaml:ro
